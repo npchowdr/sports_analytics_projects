@@ -1,0 +1,1577 @@
+---
+title: "Colts Game 1 (2025) — Data Pull + Integrity-First Exploratory Data Analysis"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+## Libraries
+
+Install packages separately if needed:
+
+```{r package}
+install.packages(c(
+   "nflreadr",
+   "tidyverse",
+   "lubridate",
+   "janitor",
+   "scales",
+   "gt",
+   "ggrepel",
+   "zoo",
+   "glue"
+))
+```
+
+```{r package2}
+install.packages(c(
+   "xfun", 
+   "knitr", 
+   "rmarkdown", 
+   "evaluate"
+))
+```
+
+```{r libraries}
+library(nflreadr)
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(scales)
+library(gt)
+library(ggrepel)
+library(zoo)
+library(glue)
+```
+
+## Parameters
+
+Set the team and season to analyze.
+
+```{r parameters}
+team   <- "IND"
+season <- 2025
+```
+
+### Confirm the installed `nflreadr` recognizes the requested season
+
+```{r season-check}
+recognized_season <- nflreadr::most_recent_season()
+
+message(
+  glue(
+    "Installed nflreadr recognizes {recognized_season} ",
+    "as the most recent NFL season."
+  )
+)
+
+if (season > recognized_season) {
+
+  stop(
+    glue(
+      "\nRequested season = {season}, but your installed ",
+      "version of nflreadr only recognizes seasons through ",
+      "{recognized_season}.\n\n",
+      "Update nflreadr, restart R, and run the script again."
+    )
+  )
+}
+```
+## Part 1: Data Access & Integrity (R)
+
+## Load and Prepare Data
+
+Load schedules, rosters, play-by-play, and officials data using nflreadr.
+
+Identify the Colts' first regular-season game
+
+```{r find-game}
+sched <- load_schedules(seasons = season) %>%
+  clean_names()
+
+colts_g1 <- sched %>%
+  filter(
+    .data$game_type == "REG",
+    .data$season == .env$season,
+    .data$home_team == .env$team |
+      .data$away_team == .env$team
+  ) %>%
+  arrange(.data$gameday, .data$week) %>%
+  slice(1)
+
+if (nrow(colts_g1) != 1) {
+
+  stop(
+    "Could not uniquely identify the Colts' first regular-season game."
+  )
+}
+
+game_id <- colts_g1$game_id
+week    <- colts_g1$week
+gameday <- colts_g1$gameday
+home_tm <- colts_g1$home_team
+away_tm <- colts_g1$away_team
+
+opp <- ifelse(
+  home_tm == team,
+  away_tm,
+  home_tm
+)
+
+message(
+  glue(
+    "\nFound Colts Week {week} game:\n",
+    "{away_tm} @ {home_tm}\n",
+    "Date: {gameday}\n",
+    "game_id: {game_id}"
+  )
+)
+```
+
+## Coding Questions
+
+Which function loads the schedule data?
+The function that loads the schedule data is nflreadr’s load_schedules()
+
+How do we filter for game_type == "REG" and ensure we get only the first game?
+The code to this is seen on lines 95-103. We use filter(.data$game_type == "REG") to get regular season games and use arrange to order the data by week and then slice(1) to get only the first game of the season.
+
+Why do we use arrange() before slice(1)?
+We want to order the returned data to be by game date/week using the arrange function to ensure that when we take a slice  it would be the first game of the season.
+
+## Pull core data
+
+Load play-by-play, weekly rosters, officials, and the player master table for the identified game.
+
+```{r pull-data}
+pbp_g1 <- load_pbp(seasons = season) %>%
+  clean_names() %>%
+  filter(.data$game_id == .env$game_id)
+
+rw_g1 <- load_rosters_weekly(seasons = season) %>%
+  clean_names() %>%
+  filter(
+    .data$week == .env$week,
+    .data$team %in% c(.env$team, .env$opp)
+  )
+
+officials_g1 <- load_officials(seasons = season) %>%
+  clean_names() %>%
+  filter(.data$game_id == .env$game_id)
+
+players_master <- load_players() %>%
+  clean_names()
+
+if (nrow(pbp_g1) == 0) {
+
+  stop(
+    glue(
+      "No play-by-play rows were found for game_id {game_id}."
+    )
+  )
+}
+```
+
+## Data integrity checks
+
+Before any analysis, we run a battery of structural, uniqueness, referential-integrity, missingness, range, and consistency checks on the pulled data.
+
+### A. Structural sanity
+
+Row and column counts for each pulled table.
+
+```{r structural-sanity}
+cat("\n")
+cat("============================================================\n")
+cat("DATA STRUCTURE\n")
+cat("============================================================\n")
+
+cat(
+  "PBP rows / columns:",
+  nrow(pbp_g1),
+  "/",
+  ncol(pbp_g1),
+  "\n"
+)
+
+cat(
+  "Weekly roster rows / columns:",
+  nrow(rw_g1),
+  "/",
+  ncol(rw_g1),
+  "\n"
+)
+
+cat(
+  "Officials rows / columns:",
+  nrow(officials_g1),
+  "/",
+  ncol(officials_g1),
+  "\n"
+)
+```
+
+### B. Play-level key uniqueness
+
+Confirm `(game_id, play_id)` uniquely identifies each play.
+
+```{r key-uniqueness}
+dup_plays <- pbp_g1 %>%
+  filter(!is.na(.data$play_id)) %>%
+  count(.data$game_id, .data$play_id) %>%
+  filter(.data$n > 1)
+
+if (nrow(dup_plays) > 0) {
+
+  warning(
+    "Duplicate (game_id, play_id) combinations detected. ",
+    "Inspect `dup_plays`."
+  )
+
+} else {
+
+  cat(
+    "\nKey check passed: ",
+    "(game_id, play_id) is unique for this game.\n",
+    sep = ""
+  )
+}
+```
+
+### C. Weekly-roster duplicate check
+
+Confirm `(team, gsis_id, week)` doesn't contain repeats.
+
+```{r roster-duplicates}
+if (
+  all(
+    c("team", "gsis_id", "week") %in% names(rw_g1)
+  )
+) {
+
+  dup_roster <- rw_g1 %>%
+    count(
+      .data$team,
+      .data$gsis_id,
+      .data$week
+    ) %>%
+    filter(.data$n > 1)
+
+  if (nrow(dup_roster) > 0) {
+
+    message(
+      "Weekly roster contains repeated ",
+      "(team, gsis_id, week) combinations. ",
+      "Inspect `dup_roster` if needed."
+    )
+  }
+}
+```
+
+### D. Roster -> player master referential integrity
+
+What share of `gsis_id` values in the weekly roster resolve to a row in the player master table.
+
+```{r referential-integrity}
+if (
+  "gsis_id" %in% names(rw_g1) &&
+  "gsis_id" %in% names(players_master)
+) {
+
+  roster_master_match <- rw_g1 %>%
+    filter(!is.na(.data$gsis_id)) %>%
+    mutate(
+      in_master =
+        .data$gsis_id %in% players_master$gsis_id
+    ) %>%
+    summarize(
+      match_rate = mean(.data$in_master)
+    )
+
+  cat(
+    "\nPlayer master match rate:",
+    percent(
+      roster_master_match$match_rate,
+      accuracy = 0.1
+    ),
+    "\n"
+  )
+
+} else {
+
+  message(
+    "gsis_id was unavailable for roster/master matching."
+  )
+}
+```
+
+### E. Missingness in important PBP fields
+
+```{r missingness}
+na_rate <- function(x) {
+  mean(is.na(x))
+}
+
+critical_fields <- c(
+  "epa",
+  "success",
+  "posteam",
+  "defteam",
+  "yardline_100",
+  "down",
+  "ydstogo",
+  "play_type"
+)
+
+available_critical_fields <- intersect(
+  critical_fields,
+  names(pbp_g1)
+)
+
+na_summary <- pbp_g1 %>%
+  summarize(
+    across(
+      all_of(available_critical_fields),
+      na_rate,
+      .names = "na_{.col}"
+    )
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing_rate"
+  ) %>%
+  mutate(
+    variable = str_remove(
+      .data$variable,
+      "^na_"
+    )
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("MISSINGNESS\n")
+cat("============================================================\n")
+
+print(na_summary)
+```
+
+### F. Range and logic checks
+
+Flag out-of-range `yardline_100`, invalid `down` values, non-positive `ydstogo`, and any unexpected multiple `game_id`s.
+
+```{r range-checks}
+bad_yardline <- pbp_g1 %>%
+  filter(
+    !is.na(.data$yardline_100),
+    .data$yardline_100 < 0 |
+      .data$yardline_100 > 100
+  )
+
+if (nrow(bad_yardline) > 0) {
+
+  warning(
+    "Out-of-range yardline_100 values detected."
+  )
+}
+
+bad_down <- pbp_g1 %>%
+  filter(
+    !is.na(.data$down),
+    !(.data$down %in% 1:4)
+  )
+
+if (nrow(bad_down) > 0) {
+
+  warning(
+    "Unexpected down values outside 1-4 detected."
+  )
+}
+
+bad_ydstogo <- pbp_g1 %>%
+  filter(
+    !is.na(.data$ydstogo),
+    .data$ydstogo <= 0
+  )
+
+if (nrow(bad_ydstogo) > 0) {
+
+  warning(
+    "Negative yards-to-go values detected."
+  )
+}
+
+if (
+  n_distinct(pbp_g1$game_id) != 1
+) {
+
+  warning(
+    "Multiple game_ids exist in pbp_g1."
+  )
+}
+```
+
+### G. Team consistency
+
+Confirm `posteam`/`defteam` only ever contain the two teams expected for this game.
+
+```{r team-consistency}
+valid_teams <- c(team, opp)
+
+weird_posteam <- pbp_g1 %>%
+  filter(
+    !is.na(.data$posteam),
+    !(.data$posteam %in% .env$valid_teams)
+  ) %>%
+  distinct(.data$posteam)
+
+weird_defteam <- pbp_g1 %>%
+  filter(
+    !is.na(.data$defteam),
+    !(.data$defteam %in% .env$valid_teams)
+  ) %>%
+  distinct(.data$defteam)
+
+if (nrow(weird_posteam) > 0) {
+
+  warning(
+    "Unexpected posteam abbreviations detected."
+  )
+}
+
+if (nrow(weird_defteam) > 0) {
+
+  warning(
+    "Unexpected defensive-team abbreviations detected."
+  )
+}
+
+cat("\n")
+cat("Teams appearing as offense:\n")
+
+print(
+  sort(
+    unique(
+      na.omit(pbp_g1$posteam)
+    )
+  )
+)
+
+cat("\nTeams appearing as defense:\n")
+
+print(
+  sort(
+    unique(
+      na.omit(pbp_g1$defteam)
+    )
+  )
+)
+```
+
+## Coding Questions
+What does nrow(dup_plays) tell us?
+It tells us if there are more than 1 play with the same play id for game 1 to check if any play was duplicated in the data set.
+
+Why is checking yardline_100 range important?
+A football field is 100 yards so the acceptable yardage range is between 0-100. If we find any values that are outside of this range it would show that there are errors/data anomalies with the dataset. 
+
+If you find rows with ydstogo <= 0, what might they represent?
+If yards to go is negative it indicates there is an error in the dataset. However, ydstogo = 0 is used as a flag for when the play listed is a timeout, end of quarter/game, kickoff, extra point or two point conversion.
+
+## Game overview
+
+### Final score
+
+```{r final-score}
+final_score <- pbp_g1 %>%
+  filter(
+    !is.na(.data$total_home_score),
+    !is.na(.data$total_away_score)
+  ) %>%
+  arrange(.data$play_id) %>%
+  slice_tail(n = 1) %>%
+  transmute(
+    home_team  = home_tm,
+    away_team  = away_tm,
+    home_score = .data$total_home_score,
+    away_score = .data$total_away_score
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("FINAL SCORE\n")
+cat("============================================================\n")
+
+print(final_score)
+```
+
+## Coding Questions
+Why is it safer to use cumulative scoreboard fields than to reconstruct points from individual scoring-event flags?
+There are many edge cases in football scoring such as defensive/special teams touchdowns and safeties that can make it complicated to reconstruct points from scoring events. Therefore we are less likely to introduce errors if we use the cumulative scoreboard fields.
+
+What types of plays could cause problems if we tried to assign scoring points using posteam?
+Defensive / ST touchdowns and safeties.
+
+### Score by quarter
+
+```{r score-by-quarter}
+quarter_end <- pbp_g1 %>%
+  filter(
+    .data$qtr %in% 1:4,
+    !is.na(.data$total_home_score),
+    !is.na(.data$total_away_score)
+  ) %>%
+  arrange(.data$play_id) %>%
+  group_by(.data$qtr) %>%
+  slice_tail(n = 1) %>%
+  ungroup() %>%
+  transmute(
+    qtr = .data$qtr,
+    home_cumulative = .data$total_home_score,
+    away_cumulative = .data$total_away_score
+  ) %>%
+  arrange(.data$qtr) %>%
+  mutate(
+    home_points =
+      .data$home_cumulative -
+      lag(
+        .data$home_cumulative,
+        default = 0
+      ),
+
+    away_points =
+      .data$away_cumulative -
+      lag(
+        .data$away_cumulative,
+        default = 0
+      )
+  )
+
+score_by_q <- quarter_end %>%
+  transmute(
+    quarter = .data$qtr,
+
+    ind_points = case_when(
+      home_tm == team ~ .data$home_points,
+      away_tm == team ~ .data$away_points,
+      TRUE ~ NA_real_
+    ),
+
+    opp_points = case_when(
+      home_tm == opp ~ .data$home_points,
+      away_tm == opp ~ .data$away_points,
+      TRUE ~ NA_real_
+    )
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("SCORING BY QUARTER\n")
+cat("============================================================\n")
+
+print(score_by_q)
+```
+
+## Coding Questions
+Why do we identify the final play of each quarter before calculating quarter scoring?
+We need to identify the endpoint of where we should be looking for changes in the score if we are looking for quarter scoring.
+
+How would you calculate first-half vs second-half points?
+We would group first half (Q1 and Q2) and second half (Q3 and Q4) and then sum the points for the halves. Code added below.
+
+
+## Tempo
+
+Median seconds between plays, by team, within each drive.
+
+```{r tempo}
+tempo_plays <- pbp_g1 %>%
+  filter(
+    .data$play_type %in% c("run", "pass"),
+    !is.na(.data$posteam),
+    !is.na(.data$drive),
+    !is.na(.data$game_seconds_remaining)
+  ) %>%
+  arrange(
+    .data$posteam,
+    .data$drive,
+    desc(.data$game_seconds_remaining)
+  ) %>%
+  group_by(
+    .data$posteam,
+    .data$drive
+  ) %>%
+  mutate(
+    sec_between =
+      lag(.data$game_seconds_remaining) -
+      .data$game_seconds_remaining
+  ) %>%
+  ungroup()
+
+tempo <- tempo_plays %>%
+  filter(
+    !is.na(.data$sec_between),
+    .data$sec_between >= 0
+  ) %>%
+  group_by(.data$posteam) %>%
+  summarize(
+    median_sec_between_plays =
+      median(
+        .data$sec_between,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("TEMPO\n")
+cat("============================================================\n")
+
+print(tempo)
+```
+
+## Offensive play mix and efficiency
+
+```{r offensive-mix}
+offensive_plays <- pbp_g1 %>%
+  filter(
+    .data$play_type %in% c("run", "pass"),
+    !is.na(.data$posteam)
+  ) %>%
+  mutate(
+    play_family = case_when(
+      .data$play_type == "run"  ~ "Run",
+      .data$play_type == "pass" ~ "Pass",
+      TRUE ~ NA_character_
+    )
+  )
+
+off_mix <- offensive_plays %>%
+  group_by(
+    .data$posteam,
+    .data$play_family
+  ) %>%
+  summarize(
+    plays = n(),
+
+    epa_per_play =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      ),
+
+    yards_per_play =
+      mean(
+        .data$yards_gained,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  ) %>%
+  group_by(.data$posteam) %>%
+  mutate(
+    play_share =
+      .data$plays /
+      sum(.data$plays)
+  ) %>%
+  ungroup() %>%
+  arrange(
+    .data$posteam,
+    desc(.data$plays)
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("OFFENSIVE MIX AND EFFICIENCY\n")
+cat("============================================================\n")
+
+print(off_mix)
+```
+
+## Coding Questions
+Why do we create a play_family variable instead of using play_type directly?
+We create play_family variable so we group pass and run and ignore all the other play_types such as kickoff, field_goal, no_play, and NA.
+
+How can we verify that share of plays add up to 1.0?
+We can verify that the pass play_share + run play_share adds up to 1.0 for each team. We would group by team and sum the play_shares.
+
+
+## EPA distribution
+
+Histogram of EPA per play, split by Colts vs. Opponent, with a vertical line marking each side's mean.
+
+```{r epa-distribution, fig.width=8, fig.height=5}
+epa_dist <- offensive_plays %>%
+  filter(!is.na(.data$epa)) %>%
+  mutate(
+    offense = if_else(
+      .data$posteam == team,
+      "Colts",
+      "Opponent"
+    )
+  )
+
+epa_means <- epa_dist %>%
+  group_by(.data$offense) %>%
+  summarize(
+    mean_epa =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+ggplot(
+  epa_dist,
+  aes(
+    x = .data$epa,
+    fill = .data$offense
+  )
+) +
+
+  geom_histogram(
+    bins = 40,
+    alpha = 0.55,
+    position = "identity"
+  ) +
+
+  geom_vline(
+    data = epa_means,
+    aes(
+      xintercept = .data$mean_epa,
+      color = .data$offense
+    ),
+    linewidth = 0.9
+  ) +
+
+  scale_x_continuous(
+    labels = number_format(
+      accuracy = 0.1
+    )
+  ) +
+
+  labs(
+    title = "EPA Distribution",
+    subtitle = "Run and pass plays",
+    x = "EPA per play",
+    y = "Number of plays",
+    fill = "",
+    color = ""
+  ) +
+
+  theme_minimal()
+```
+
+## Situational analysis
+
+Success rate by down and yards-to-go bucket, faceted by down, colored by team.
+
+```{r situational-analysis, fig.width=9, fig.height=7}
+situ <- offensive_plays %>%
+  filter(
+    !is.na(.data$down),
+    !is.na(.data$ydstogo)
+  ) %>%
+  mutate(
+    ytg_bucket = case_when(
+      .data$ydstogo <= 2  ~ "1-2",
+      .data$ydstogo <= 5  ~ "3-5",
+      .data$ydstogo <= 10 ~ "6-10",
+      TRUE                ~ "11+"
+    ),
+
+    ytg_bucket = factor(
+      .data$ytg_bucket,
+      levels = c(
+        "1-2",
+        "3-5",
+        "6-10",
+        "11+"
+      )
+    ),
+
+    down_lab =
+      paste0(
+        "Down ",
+        .data$down
+      )
+  ) %>%
+
+  group_by(
+    .data$posteam,
+    .data$down_lab,
+    .data$ytg_bucket
+  ) %>%
+
+  summarize(
+    plays = n(),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      ),
+
+    epa_per_play =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+ggplot(
+  situ,
+  aes(
+    x = .data$ytg_bucket,
+    y = .data$success_rate,
+    group = .data$posteam,
+    color = .data$posteam
+  )
+) +
+
+  geom_line(
+    linewidth = 1
+  ) +
+
+  geom_point(
+    size = 2
+  ) +
+
+  facet_wrap(
+    ~ down_lab
+  ) +
+
+  scale_y_continuous(
+    labels = percent
+  ) +
+
+  labs(
+    title = "Success Rate by Down and Distance",
+    x = "Yards to go",
+    y = "Success rate",
+    color = "Offense"
+  ) +
+
+  theme_minimal()
+```
+
+## Coding Questions
+What does case_when() do in creating ytg_bucket?
+It creates groupings or buckets based on the ydstogo on a given play. It is used to create 4 cases, “1-2” for when ydstogo <= 2, “3-5” for when 2 < ydstogo  <= 5, “6-10” for when 5 < ydstogo  <= 10, and “11+” for all other values that did not fall into the previous cases.
+
+What patterns do you see across 1st, 2nd, 3rd downs?
+1st down - success rate increases with ydstogo
+2nd down - success rate decreases from “1-2” to “3-5” and then success rate increases as ydstogo increases
+3rd down - success rate decreases as ydstogo increases.
+
+
+## Field position
+
+EPA per play by starting field zone, grouped by team.
+
+```{r field-position, fig.width=8, fig.height=5}
+fieldpos <- offensive_plays %>%
+  filter(
+    !is.na(.data$yardline_100)
+  ) %>%
+  mutate(
+    field_zone = case_when(
+      .data$yardline_100 >= 80 ~ "Own 1-20",
+      .data$yardline_100 >= 50 ~ "Own 21-50",
+      .data$yardline_100 >= 21 ~ "Opponent 21-49",
+      TRUE                     ~ "Red Zone"
+    ),
+
+    field_zone = factor(
+      .data$field_zone,
+      levels = c(
+        "Own 1-20",
+        "Own 21-50",
+        "Opponent 21-49",
+        "Red Zone"
+      )
+    )
+  ) %>%
+
+  group_by(
+    .data$posteam,
+    .data$field_zone
+  ) %>%
+
+  summarize(
+    plays = n(),
+
+    epa_per_play =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+ggplot(
+  fieldpos,
+  aes(
+    x = .data$field_zone,
+    y = .data$epa_per_play,
+    fill = .data$posteam
+  )
+) +
+
+  geom_col(
+    position = position_dodge(
+      width = 0.8
+    )
+  ) +
+
+  coord_flip() +
+
+  labs(
+    title = "EPA per Play by Field Position",
+    x = NULL,
+    y = "EPA per play",
+    fill = "Offense"
+  ) +
+
+  theme_minimal()
+```
+
+## Drive analysis
+
+Per-drive plays, yards, EPA, success rate, and whether the drive ended in a score.
+
+```{r drive-analysis}
+drive_sum <- pbp_g1 %>%
+  filter(
+    !is.na(.data$drive),
+    !is.na(.data$posteam),
+    .data$play_type %in%
+      c(
+        "run",
+        "pass",
+        "field_goal",
+        "punt"
+      )
+  ) %>%
+
+  group_by(
+    .data$posteam,
+    .data$drive
+  ) %>%
+
+  summarize(
+    plays = n(),
+
+    yards =
+      sum(
+        .data$yards_gained,
+        na.rm = TRUE
+      ),
+
+    epa =
+      sum(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      ),
+
+    touchdown =
+      any(
+        .data$touchdown == 1,
+        na.rm = TRUE
+      ),
+
+    made_field_goal =
+      any(
+        .data$field_goal_result == "made",
+        na.rm = TRUE
+      ),
+
+    scored =
+      touchdown |
+      made_field_goal,
+
+    .groups = "drop"
+  ) %>%
+
+  arrange(
+    .data$posteam,
+    .data$drive
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("DRIVE SUMMARY\n")
+cat("============================================================\n")
+
+print(
+  drive_sum,
+  n = 50
+)
+```
+
+## Coding Questions
+Why might drive be missing for some plays?
+Drive is not included for start of game, timeouts, end of quarters/half/game. 
+
+What does a negative total EPA on a drive mean?
+A negative total EPA on a drive means the pos_team did not score.
+
+## Colts receiving
+
+Target counts, plus total and mean EPA by receiver.
+
+```{r colts-targets}
+colts_targets <- pbp_g1 %>%
+  filter(
+    .data$posteam == team,
+    .data$pass == 1,
+    !is.na(.data$receiver_player_name)
+  ) %>%
+
+  count(
+    .data$receiver_player_name,
+    name = "targets",
+    sort = TRUE
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("COLTS TARGETS\n")
+cat("============================================================\n")
+
+print(colts_targets)
+```
+
+```{r epa-by-receiver, fig.width=8, fig.height=6}
+epa_by_receiver <- pbp_g1 %>%
+  filter(
+    .data$posteam == team,
+    .data$pass == 1,
+    !is.na(.data$receiver_player_name)
+  ) %>%
+
+  group_by(
+    .data$receiver_player_name
+  ) %>%
+
+  summarize(
+    targets = n(),
+
+    epa_sum =
+      sum(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    epa_mean =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  ) %>%
+
+  arrange(
+    desc(.data$epa_sum)
+  )
+
+ggplot(
+  epa_by_receiver,
+  aes(
+    x = .data$targets,
+    y = .data$epa_sum,
+    label = .data$receiver_player_name
+  )
+) +
+
+  geom_point(
+    size = 3
+  ) +
+
+  geom_text_repel(
+    min.segment.length = 0
+  ) +
+
+  labs(
+    title = "Colts Receivers: EPA vs. Targets",
+    x = "Targets",
+    y = "Total EPA"
+  ) +
+
+  theme_minimal()
+```
+
+
+## Colts rushing
+
+Attempts, yards, EPA, and success rate by rusher.
+
+```{r colts-rushing}
+colts_rushers <- pbp_g1 %>%
+  filter(
+    .data$posteam == team,
+    .data$rush == 1,
+    !is.na(.data$rusher_player_name)
+  ) %>%
+
+  group_by(
+    .data$rusher_player_name
+  ) %>%
+
+  summarize(
+    rush_attempts = n(),
+
+    rushing_yards =
+      sum(
+        .data$yards_gained,
+        na.rm = TRUE
+      ),
+
+    yards_per_carry =
+      mean(
+        .data$yards_gained,
+        na.rm = TRUE
+      ),
+
+    total_epa =
+      sum(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    mean_epa =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  ) %>%
+
+  arrange(
+    desc(.data$rush_attempts)
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("COLTS RUSHING\n")
+cat("============================================================\n")
+
+print(colts_rushers)
+```
+## Coding Questions
+Why filter for pass == 1 when counting targets?
+There is only a valid target on passing plays.
+
+Who had the highest EPA contribution per touch?
+A. Dubin had the highest EPA contribution per touch at 1.494.
+
+## Penalties
+
+Counts by team, offense/defense side, and penalty type.
+
+```{r penalties}
+penalties <- pbp_g1 %>%
+  filter(
+    .data$penalty == 1
+  ) %>%
+
+  mutate(
+    off_def = case_when(
+      is.na(.data$penalty_team) ~ "Unknown",
+
+      .data$penalty_team ==
+        .data$posteam ~ "Offense",
+
+      .data$penalty_team ==
+        .data$defteam ~ "Defense",
+
+      TRUE ~ "Other"
+    )
+  ) %>%
+
+  count(
+    .data$penalty_team,
+    .data$off_def,
+    .data$penalty_type,
+    sort = TRUE
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("PENALTIES\n")
+cat("============================================================\n")
+
+print(
+  penalties,
+  n = 30
+)
+```
+
+## Coding Questions
+Which team committed more penalties?
+The Colt committed more penalties than the Dolphins (4 vs 3)
+
+How might a key penalty change win probability?
+A key defensive pass interference or other defensive penalty can move the offensive team into scoring possession greatly increasing their win probability.
+
+Conversely a key offensive penalty can move them out of field goal range late in the game or further reduce the success rate of a touchdown, reducing their win probability.
+
+
+## Special teams
+
+Field goal results and punt distance summary.
+
+```{r special-teams}
+st_fg <- pbp_g1 %>%
+  filter(
+    .data$play_type == "field_goal"
+  ) %>%
+
+  count(
+    .data$posteam,
+    .data$field_goal_result
+  )
+
+st_punt <- pbp_g1 %>%
+  filter(
+    .data$play_type == "punt"
+  ) %>%
+
+  group_by(
+    .data$posteam
+  ) %>%
+
+  summarize(
+    punts = n(),
+
+    avg_punt_distance =
+      mean(
+        .data$kick_distance,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+cat("\n")
+cat("============================================================\n")
+cat("SPECIAL TEAMS\n")
+cat("============================================================\n")
+
+print(
+  list(
+    field_goals = st_fg,
+    punts = st_punt
+  )
+)
+```
+
+## Performance by quarter
+
+EPA per play by quarter, by team.
+
+```{r performance-by-quarter, fig.width=8, fig.height=5}
+epa_by_q <- offensive_plays %>%
+  filter(
+    .data$qtr %in% 1:4
+  ) %>%
+
+  group_by(
+    .data$posteam,
+    .data$qtr
+  ) %>%
+
+  summarize(
+    plays = n(),
+
+    epa_per_play =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+ggplot(
+  epa_by_q,
+  aes(
+    x = factor(.data$qtr),
+    y = .data$epa_per_play,
+    group = .data$posteam,
+    color = .data$posteam
+  )
+) +
+
+  geom_line(
+    linewidth = 1
+  ) +
+
+  geom_point(
+    size = 2
+  ) +
+
+  labs(
+    title = "EPA per Play by Quarter",
+    x = "Quarter",
+    y = "EPA per play",
+    color = "Offense"
+  ) +
+
+  theme_minimal()
+```
+
+## Colts rolling pass rate
+
+10-play moving average of pass rate across the Colts' offensive snaps.
+
+```{r rolling-pass-rate, fig.width=9, fig.height=5}
+colts_seq <- pbp_g1 %>%
+  filter(
+    .data$posteam == team,
+    .data$play_type %in% c(
+      "pass",
+      "run"
+    )
+  ) %>%
+
+  arrange(
+    desc(.data$game_seconds_remaining),
+    .data$play_id
+  ) %>%
+
+  mutate(
+    play_index = row_number(),
+
+    pass_flag =
+      if_else(
+        .data$play_type == "pass",
+        1,
+        0
+      )
+  )
+
+if (nrow(colts_seq) >= 10) {
+
+  colts_seq_roll <- colts_seq %>%
+    mutate(
+      pass_rate_10 =
+        zoo::rollapply(
+          .data$pass_flag,
+          width = 10,
+          FUN = mean,
+          align = "right",
+          fill = NA_real_
+        )
+    )
+
+  ggplot(
+    colts_seq_roll,
+    aes(
+      x = .data$play_index,
+      y = .data$pass_rate_10
+    )
+  ) +
+
+    geom_line(
+      linewidth = 1
+    ) +
+
+    scale_y_continuous(
+      labels = percent
+    ) +
+
+    labs(
+      title = "Colts Rolling Pass Rate",
+      subtitle = "10-play moving window",
+      x = "Colts offensive play",
+      y = "Pass rate"
+    ) +
+
+    theme_minimal()
+}
+```
+
+##Coding Questions
+How does rolling pass rate change after halftime?
+The rolling pass rate decreases greatly after halftime 
+
+What might explain a sudden spike or dip?
+A sudden spike would be explained by a increased pass rate over the last 10 plays, this could be caused by an end of half scenario where they are trying to move the ball down the field and score while managing the clock. It could also be explained by the coaching staff continuing to lean on the pass because it is working or in situations where the team is behind the sticks due to a sack of penalty and need to pass multiple plays in a row to get a first down.
+
+A sudden dip would be explained by a decreased pass rate over the last 10 plays, this could be explained by running the ball or kneeling at the end of the game to kill more clock when you have the lead. It could also be explained by the coaching staff leaning on the run game repeatedly when it is working and the team is ahead of the sticks. 
+
+
+## Compact Colts offensive summary
+
+A single-row rollup of the Colts' overall offensive tendencies and efficiency.
+
+```{r colts-offense-summary}
+colts_off <- offensive_plays %>%
+  filter(
+    .data$posteam == team
+  ) %>%
+
+  summarize(
+    plays = n(),
+
+    pass_plays =
+      sum(
+        .data$play_type == "pass"
+      ),
+
+    rush_plays =
+      sum(
+        .data$play_type == "run"
+      ),
+
+    pass_rate =
+      mean(
+        .data$play_type == "pass"
+      ),
+
+    total_yards =
+      sum(
+        .data$yards_gained,
+        na.rm = TRUE
+      ),
+
+    yards_per_play =
+      mean(
+        .data$yards_gained,
+        na.rm = TRUE
+      ),
+
+    total_epa =
+      sum(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    mean_epa =
+      mean(
+        .data$epa,
+        na.rm = TRUE
+      ),
+
+    success_rate =
+      mean(
+        .data$success,
+        na.rm = TRUE
+      )
+  )
+
+colts_off
+```
+
+## Plays by team and type
+
+```{r plays-by-team-type}
+plays_by_team_type <- pbp_g1 %>%
+  filter(
+    !is.na(.data$posteam)
+  ) %>%
+
+  count(
+    .data$posteam,
+    .data$play_type,
+    sort = TRUE
+  )
+
+plays_by_team_type
+```
+
+## Final console summary
+
+A consolidated printout of the key objects built throughout this analysis.
+
+```{r final-summary}
+cat("\n")
+cat("============================================================\n")
+cat("GAME SUMMARY\n")
+cat("============================================================\n")
+
+print(
+  list(
+
+    game_header = tibble(
+      season = season,
+      week = week,
+      gameday = gameday,
+      home = home_tm,
+      away = away_tm,
+      game_id = game_id,
+      colts_opponent = opp
+    ),
+
+    final_score =
+      final_score,
+
+    pbp_rows =
+      nrow(pbp_g1),
+
+    roster_rows =
+      nrow(rw_g1),
+
+    officials_rows =
+      nrow(officials_g1),
+
+    tempo =
+      tempo,
+
+    plays_by_team_type =
+      plays_by_team_type,
+
+    colts_offense =
+      colts_off
+  )
+)
+```
+
+## End
+
+```{r end}
+cat("\nAnalysis complete.\n")
+```
